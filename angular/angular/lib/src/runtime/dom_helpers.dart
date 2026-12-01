@@ -390,7 +390,10 @@ void updateRenderClass(dynamic node, String className, bool enabled) {
 @dart2js.noInline
 void updateRenderAttribute(dynamic node, String name, String? value) {
   if (node is RenderNode) {
-    if (value != null) {
+    // A null removes the attribute, as on an element (CER3-91).
+    if (value == null) {
+      node.removeAttribute(name);
+    } else {
       node.setAttribute(name, value);
     }
     return;

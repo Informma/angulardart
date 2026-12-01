@@ -40,6 +40,9 @@ abstract class RenderNode {
   /// Définit un attribut HTML.
   void setAttribute(String name, String value);
 
+  /// Retire un attribut HTML (une liaison devenue nulle).
+  void removeAttribute(String name);
+
   /// Définit une propriété de style CSS.
   void setStyle(String name, String? value);
 

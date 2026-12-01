@@ -60,6 +60,12 @@ class BrowserRenderNode implements RenderNode {
   }
 
   @override
+  void removeAttribute(String name) {
+    if (_isText || _isComment) return;
+    _element.attributes.remove(name);
+  }
+
+  @override
   void setStyle(String name, String? value) {
     if (_isText || _isComment) return;
     if (value == null) {

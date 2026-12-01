@@ -132,6 +132,11 @@ class ServerRenderNode implements RenderNode {
   }
 
   @override
+  void removeAttribute(String name) {
+    _attrs.remove(name);
+  }
+
+  @override
   void setStyle(String name, String? value) {
     if (value == null) {
       _styles.remove(name);

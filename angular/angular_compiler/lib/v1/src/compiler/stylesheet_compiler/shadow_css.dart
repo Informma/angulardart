@@ -1,6 +1,7 @@
 import 'package:csslib/parser.dart';
 import 'package:csslib/visitor.dart';
 import 'package:angulardart_compiler/v1/cli.dart';
+import 'package:angulardart_compiler/v2/context.dart';
 
 /// This is a limited shim for Shadow DOM CSS styling.
 ///
@@ -83,11 +84,19 @@ String shimShadowCss(
   String hostClass, {
   bool useLegacyEncapsulation = false,
 }) {
+  // csslib reads the argument of :has(), :is() and :where() as an `an+b`
+  // expression, and :not()'s as one simple selector: they are lifted out
+  // before it parses, and put back after (CER3-96).
+  var lifted = <_Lifted>[];
+  css = _liftSelectorArguments(css, lifted);
+
   var errors = <Message>[];
   var styleSheet = parse(css, errors: errors);
 
+  // A selector csslib cannot read is printed broken, and its braces swallow
+  // the rules after it: the build fails instead (CER3-96).
   if (errors.isNotEmpty) {
-    logWarning('Errors parsing CSS:\n${errors.join('\n')}');
+    throw BuildError.withoutContext('Errors parsing CSS:\n${errors.join('\n')}');
   }
 
   var shadowTransformer = useLegacyEncapsulation
@@ -96,7 +105,172 @@ String shimShadowCss(
   shadowTransformer.visitTree(styleSheet);
   var printer = CssPrinter();
   printer.visitTree(styleSheet);
-  return printer.toString();
+  return _restoreSelectorArguments(printer.toString(), lifted, contentClass,
+      hostClass, useLegacyEncapsulation);
+}
+
+/// A functional pseudo-class lifted out of a selector before csslib parses
+/// it: its name and its argument as written.
+class _Lifted {
+  _Lifted(this.name, this.argument);
+
+  final String name;
+  final String argument;
+}
+
+const _liftedNames = ['has', 'is', 'where', 'not'];
+const _placeholderPrefix = '-ng-sel-';
+
+/// One simple selector: csslib reads `:not()` of it already.
+final _simpleSelector = RegExp(
+    r'^\s*(?:\*|[A-Za-z_-][\w-]*|[.#][A-Za-z_-][\w-]*|\[[^\]]*\]|:[A-Za-z_-][\w-]*)\s*$');
+
+/// Replaces each `:has(…)`, `:is(…)`, `:where(…)`, and `:not(…)` of more than
+/// one simple selector, in a selector (text that a `{` follows), by a
+/// placeholder pseudo-class csslib reads, recording what it replaced.
+/// Strings and comments are skipped; an argument without its closing
+/// parenthesis is left for csslib to report.
+String _liftSelectorArguments(String css, List<_Lifted> lifted) {
+  var out = StringBuffer();
+  var i = 0;
+  while (i < css.length) {
+    var c = css[i];
+    if (c == '"' || c == "'") {
+      var end = _skipString(css, i);
+      out.write(css.substring(i, end));
+      i = end;
+      continue;
+    }
+    if (c == '/' && i + 1 < css.length && css[i + 1] == '*') {
+      var end = css.indexOf('*/', i + 2);
+      end = end < 0 ? css.length : end + 2;
+      out.write(css.substring(i, end));
+      i = end;
+      continue;
+    }
+    if (c == ':' && (i == 0 || css[i - 1] != ':')) {
+      String? name;
+      for (var n in _liftedNames) {
+        if (css.startsWith('$n(', i + 1)) {
+          name = n;
+          break;
+        }
+      }
+      if (name != null) {
+        var open = i + 1 + name.length;
+        var close = _matchingParen(css, open);
+        if (close > 0 && _inSelector(css, close + 1)) {
+          var argument = css.substring(open + 1, close);
+          if (name != 'not' || !_simpleSelector.hasMatch(argument)) {
+            out.write(':$_placeholderPrefix${lifted.length}');
+            lifted.add(_Lifted(name, argument));
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out.write(c);
+    i++;
+  }
+  return out.toString();
+}
+
+/// The index after the string opened at [start].
+int _skipString(String css, int start) {
+  var quote = css[start];
+  var i = start + 1;
+  while (i < css.length && css[i] != quote) {
+    if (css[i] == '\\') i++;
+    i++;
+  }
+  return i < css.length ? i + 1 : css.length;
+}
+
+/// The index of the parenthesis closing the one at [open], or -1.
+int _matchingParen(String css, int open) {
+  var depth = 0;
+  var i = open;
+  while (i < css.length) {
+    var c = css[i];
+    if (c == '"' || c == "'") {
+      i = _skipString(css, i);
+      continue;
+    }
+    if (c == '(') depth++;
+    if (c == ')') {
+      depth--;
+      if (depth == 0) return i;
+    }
+    if (c == '{' || c == '}' || c == ';') return -1;
+    i++;
+  }
+  return -1;
+}
+
+/// Whether the text from [from] reaches a `{` before a `;` or a `}`: a
+/// selector, not a declaration's value.
+bool _inSelector(String css, int from) {
+  for (var i = from; i < css.length; i++) {
+    var c = css[i];
+    if (c == '{') return true;
+    if (c == ';' || c == '}') return false;
+  }
+  return false;
+}
+
+/// Puts back what [_liftSelectorArguments] lifted. The selectors inside
+/// `:has()`, `:is()` and `:where()` are scoped as their place is: shimmed
+/// where the compound around them carries the content or the host class,
+/// left as written where it does not (after `::ng-deep`). A `:not()`'s
+/// argument is kept as written, as csslib's own `:not()` of one simple
+/// selector is.
+String _restoreSelectorArguments(String css, List<_Lifted> lifted,
+    String contentClass, String hostClass, bool useLegacyEncapsulation) {
+  if (lifted.isEmpty) return css;
+  var scopedBy = RegExp('\\.(?:${RegExp.escape(contentClass)}|'
+      '${RegExp.escape(hostClass)})(?![\\w-])');
+  var placeholder = RegExp(':${RegExp.escape(_placeholderPrefix)}(\\d+)(?!\\d)');
+  return css.replaceAllMapped(placeholder, (match) {
+    var item = lifted[int.parse(match[1]!)];
+    if (item.name == 'not') return ':not(${item.argument})';
+    var compound = _compoundAround(css, match.start, match.end);
+    var argument = scopedBy.hasMatch(compound)
+        ? _shimSelectorList(item.argument, contentClass, hostClass,
+            useLegacyEncapsulation)
+        : item.argument;
+    return ':${item.name}($argument)';
+  });
+}
+
+/// The compound selector around the text from [start] to [end].
+String _compoundAround(String css, int start, int end) {
+  bool boundary(String c) => ' \t\n>+~,{}()'.contains(c);
+  var from = start;
+  while (from > 0 && !boundary(css[from - 1])) {
+    from--;
+  }
+  var to = end;
+  while (to < css.length && !boundary(css[to])) {
+    to++;
+  }
+  return css.substring(from, to);
+}
+
+/// Shims a selector list on its own, keeping a leading combinator (a
+/// relative selector in `:has()`).
+String _shimSelectorList(String selectors, String contentClass,
+    String hostClass, bool useLegacyEncapsulation) {
+  var leading = RegExp(r'^\s*[>+~]\s*').firstMatch(selectors);
+  var prefix = leading == null ? '' : '${leading[0]!.trim()} ';
+  var rest = leading == null ? selectors : selectors.substring(leading.end);
+  var shimmed = shimShadowCss('$rest{}', contentClass, hostClass,
+          useLegacyEncapsulation: useLegacyEncapsulation)
+      .trim();
+  if (shimmed.endsWith('{}')) {
+    shimmed = shimmed.substring(0, shimmed.length - 2).trim();
+  }
+  return '$prefix$shimmed';
 }
 
 /// Returns the declaration for property [name] in [group].
